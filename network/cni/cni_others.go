@@ -21,10 +21,12 @@ package cni
 
 import (
 	"fmt"
+	"net"
 
 	"github.com/Mirantis/cri-dockerd/config"
 
 	"github.com/containernetworking/cni/libcni"
+	types100 "github.com/containernetworking/cni/pkg/types/100"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/Mirantis/cri-dockerd/network"
@@ -84,6 +86,15 @@ func (plugin *cniNetworkPlugin) GetPodNetworkStatus(
 		netnsPath,
 		network.DefaultInterfaceName,
 	)
+	if err != nil || len(ips) == 0 {
+		// Sandboxed runtimes like gVisor move the eth0 address out of the host
+		// network namespace into their userspace netstack; fall back to the
+		// cached CNI ADD result recorded by libcni.
+		if cachedIPs, cacheErr := plugin.getPodIPsFromCache(id, netnsPath); cacheErr == nil && len(cachedIPs) > 0 {
+			ips = cachedIPs
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -99,6 +110,45 @@ func (plugin *cniNetworkPlugin) GetPodNetworkStatus(
 		IP:  ips[0],
 		IPs: ips,
 	}, nil
+}
+
+func (plugin *cniNetworkPlugin) getPodIPsFromCache(
+	id config.ContainerID,
+	netnsPath string,
+) ([]net.IP, error) {
+	defaultNet := plugin.getDefaultNetwork()
+	if defaultNet == nil || defaultNet.CNIConfig == nil || defaultNet.NetworkConfig == nil {
+		return nil, fmt.Errorf("default CNI network is not initialized")
+	}
+
+	rt := &libcni.RuntimeConf{
+		ContainerID: id.ID,
+		NetNS:       netnsPath,
+		IfName:      network.DefaultInterfaceName,
+		CacheDir:    plugin.cacheDir,
+	}
+	res, err := defaultNet.CNIConfig.GetNetworkListCachedResult(defaultNet.NetworkConfig, rt)
+	if err != nil || res == nil {
+		return nil, err
+	}
+
+	result, err := types100.GetResult(res)
+	if err != nil {
+		return nil, err
+	}
+
+	var ipv4s, ipv6s []net.IP
+	for _, ipc := range result.IPs {
+		if ipc == nil || len(ipc.Address.IP) == 0 {
+			continue
+		}
+		if ipc.Address.IP.To4() != nil {
+			ipv4s = append(ipv4s, ipc.Address.IP)
+		} else {
+			ipv6s = append(ipv6s, ipc.Address.IP)
+		}
+	}
+	return append(ipv4s, ipv6s...), nil
 }
 
 // buildDNSCapabilities builds cniDNSConfig from runtimeapi.DNSConfig.

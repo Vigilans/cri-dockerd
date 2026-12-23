@@ -35,7 +35,9 @@ import (
 
 	"github.com/Mirantis/cri-dockerd/config"
 
+	"github.com/containernetworking/cni/libcni"
 	types020 "github.com/containernetworking/cni/pkg/types/020"
+	types100 "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
@@ -429,4 +431,70 @@ func TestLoNetNonNil(t *testing.T) {
 	if conf := getLoNetwork(nil); conf == nil {
 		t.Error("Expected non-nil lo network")
 	}
+}
+
+func TestGetPodNetworkStatusFallbackToCachedCNIResult(t *testing.T) {
+	containerID := config.ContainerID{Type: "docker", ID: "sandbox-gvisor-id"}
+	_, ipNet, err := net.ParseCIDR("10.244.8.216/32")
+	require.NoError(t, err)
+
+	mockCNI := &mock_cni.MockCNI{}
+	netConf := &libcni.NetworkConfigList{Name: "k8s-pod-network", CNIVersion: "0.3.1"}
+	mockCNI.On("GetNetworkListCachedResult", netConf, mock.AnythingOfType("*libcni.RuntimeConf")).Return(
+		&types100.Result{
+			CNIVersion: "1.0.0",
+			IPs: []*types100.IPConfig{
+				{Address: *ipNet},
+			},
+		},
+		nil,
+	)
+
+	fakeExec := &fakeexec.FakeExec{
+		CommandScript: []fakeexec.FakeCommandAction{
+			func(cmd string, args ...string) exec.Cmd {
+				return fakeexec.InitFakeCmd(&fakeexec.FakeCmd{
+					CombinedOutputScript: []fakeexec.FakeAction{
+						func() ([]byte, []byte, error) { return []byte(""), nil, nil },
+					},
+				}, cmd, args...)
+			},
+			func(cmd string, args ...string) exec.Cmd {
+				return fakeexec.InitFakeCmd(&fakeexec.FakeCmd{
+					CombinedOutputScript: []fakeexec.FakeAction{
+						func() ([]byte, []byte, error) { return []byte(""), nil, nil },
+					},
+				}, cmd, args...)
+			},
+		},
+	}
+
+	pods := []*containertest.FakePod{
+		{
+			Pod: &kubecontainer.Pod{
+				Containers: []*kubecontainer.Container{
+					{ID: kubecontainer.ContainerID{Type: "docker", ID: containerID.ID}},
+				},
+			},
+			NetnsPath: "/proc/12345/ns/net",
+		},
+	}
+
+	plug := &cniNetworkPlugin{
+		host:        NewFakeHost(nil, pods, nil),
+		execer:      fakeExec,
+		nsenterPath: "nsenter",
+		defaultNetwork: &cniNetwork{
+			name:          "k8s-pod-network",
+			NetworkConfig: netConf,
+			CNIConfig:     mockCNI,
+		},
+	}
+
+	status, err := plug.GetPodNetworkStatus("default", "gvisor-pod", containerID)
+	require.NoError(t, err)
+	require.NotNil(t, status)
+	require.Equal(t, "10.244.8.216", status.IP.String())
+	require.Len(t, status.IPs, 1)
+	mockCNI.AssertExpectations(t)
 }
